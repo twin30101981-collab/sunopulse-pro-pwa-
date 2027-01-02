@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sunopulse-pro-pwa-v9.3';
+const CACHE_NAME = 'sunopulse-pro-pwa-v9.4';
 const CORE_ASSETS = [
   './index.html',
   './manifest.webmanifest',

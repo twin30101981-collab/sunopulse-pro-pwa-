@@ -9,7 +9,7 @@
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
-  <title>SunoPulse Pro PWA v9.3</title>
+  <title>SunoPulse Pro PWA v9.4</title>
   <style>
     :root {
       --bg-ivory: #f8f8f5;
@@ -602,7 +602,7 @@
     <header class="topbar">
       <div class="row gap-2 min-w-0">
         <span class="topbar-brand truncate">SunoPulse Pro</span>
-        <span class="topbar-badge nowrap">v9.3</span>
+        <span class="topbar-badge nowrap">v9.4</span>
       </div>
       <div class="row gap-1_5 shrink-0">
         <button id="btnToggleTheme" type="button" class="topbar-btn" aria-label="Đổi giao diện sáng tối"></button>
@@ -611,6 +611,7 @@
       </div>
     </header>
 
+    <div id="sunoHost" class="hidden" style="padding:16px 16px 0"></div>
     <main id="mainContent" class="main-content"></main>
 
     <div id="miniPlayerWrap" class="mini-wrap">
@@ -932,6 +933,9 @@
       function writeLinkCache(c) { try { localStorage.setItem(LINK_CACHE_KEY, JSON.stringify(c)); } catch {} }
 
       let state = loadState();
+      state.isPlaying = false; // mở lại app thì chưa có gì đang phát
+      let embedUuid = null;
+      let resolvingTrackId = null;
       const audioA = document.getElementById('audioA');
       const audioB = document.getElementById('audioB');
       let activeDeck = audioA;
@@ -1054,13 +1058,14 @@
       // 6. SUNO METADATA + DURATION + LYRICS PARSER
       // ============================================================
       function normalizeSunoUrl(rawInput) {
-        const match = String(rawInput || '').trim().match(/(?:https?:\/\/)?(?:www\.)?suno\.com\/(s|song)\/([A-Za-z0-9_-]+)/i);
+        const match = String(rawInput || '').trim().match(/(?:https?:\/\/)?(?:www\.)?suno\.com\/(s|song|embed)\/([A-Za-z0-9_-]+)/i);
         if (!match) return null;
-        return { kind: match[1].toLowerCase(), id: match[2], url: 'https://suno.com/' + match[1].toLowerCase() + '/' + match[2] };
+        const kind = match[1].toLowerCase() === 's' ? 's' : 'song';
+        return { kind, id: match[2], url: 'https://suno.com/' + kind + '/' + match[2] };
       }
 
       function extractSunoUrlsFromText(rawText) {
-        const matches = String(rawText || '').match(/(?:https?:\/\/)?(?:www\.)?suno\.com\/(?:s|song)\/[A-Za-z0-9_-]+/gi) || [];
+        const matches = String(rawText || '').match(/(?:https?:\/\/)?(?:www\.)?suno\.com\/(?:s|song|embed)\/[A-Za-z0-9_-]+/gi) || [];
         const unique = new Set();
         matches.forEach((r) => { const p = normalizeSunoUrl(r); if (p) unique.add(p.url); });
         return Array.from(unique);
@@ -1125,7 +1130,7 @@
         if (!parsed) throw new Error('Link Suno không hợp lệ');
 
         const cache = readLinkCache();
-        if (!forceRefresh && cache[parsed.url] && !/^(?:Suno Track #|Bài Suno \()/.test(cache[parsed.url].title || '') && cache[parsed.url].duration) {
+        if (!forceRefresh && cache[parsed.url] && cache[parsed.url].uuid && !/^(?:Suno Track #|Bài Suno \()/.test(cache[parsed.url].title || '') && cache[parsed.url].duration) {
           return Object.assign({}, cache[parsed.url], { fromCache: true });
         }
 
@@ -1139,7 +1144,7 @@
             clearTimeout(t);
             if (res.ok) {
               const d = await res.json();
-              if (d && (d.title || d.uuid)) {
+              if (d && d.uuid) {
                 meta = { uuid: d.uuid || null, title: d.title || '', artist: d.artist || '', cover: d.cover || '', duration: d.duration || 215, lyrics: d.lyrics || '' };
               }
             }
@@ -1168,7 +1173,7 @@
                 finalUrl = (json.status && json.status.url) || parsed.url;
               }
               const extracted = parseSunoHtmlMeta(pageHtml, finalUrl);
-              if (extracted.title || extracted.uuid) { meta = extracted; break; }
+              if (extracted.uuid) { meta = extracted; break; }
             } catch {}
           }
         }
@@ -1237,6 +1242,60 @@
         return null;
       }
 
+      function unloadEmbed() {
+        const host = document.getElementById('sunoHost');
+        if (host) host.innerHTML = '';
+        embedUuid = null;
+      }
+
+      // Khung Suno nằm ngoài #mainContent để vẽ lại màn hình không làm tắt nhạc
+      function syncSunoHost() {
+        const host = document.getElementById('sunoHost');
+        const track = getCurrentTrack();
+        const uuid = track && !track.offlineSaved && isRealUuid(track.uuid) ? track.uuid : null;
+        if (embedUuid && embedUuid !== uuid) unloadEmbed();
+        const visible = state.tab === 'playing' && Boolean(uuid);
+        if (visible && !embedUuid) {
+          host.innerHTML = `<iframe src="https://suno.com/embed/${escapeHtml(uuid)}" class="suno-iframe" allow="autoplay; encrypted-media" title="${escapeHtml(track.title)}"></iframe>`;
+          embedUuid = uuid;
+        }
+        host.classList.toggle('hidden', !visible);
+      }
+
+      async function fillTrackUuid(track) {
+        const parsed = normalizeSunoUrl(track.url);
+        if (!parsed) return;
+        try {
+          const fresh = await resolveSunoTrack(track.url, { forceRefresh: true });
+          if (!fresh.uuid) return;
+          track.uuid = fresh.uuid;
+          if (/^Bài Suno \(/.test(track.title) && !/^Bài Suno \(/.test(fresh.title)) {
+            track.title = fresh.title; track.artist = fresh.artist; track.duration = fresh.duration;
+          }
+          if (!track.cover) track.cover = fresh.cover;
+          if (!track.lyrics) track.lyrics = fresh.lyrics;
+          saveState(true);
+        } catch {}
+      }
+
+      function applyFullLink(track, rawInput) {
+        const raw = String(rawInput || '').trim();
+        const parsed = normalizeSunoUrl(raw);
+        const id = isRealUuid(raw) ? raw : (parsed && parsed.kind === 'song' && isRealUuid(parsed.id) ? parsed.id : null);
+        if (id) {
+          track.uuid = id;
+          track.url = 'https://suno.com/song/' + id;
+          if (!track.cover) track.cover = 'https://cdn2.suno.ai/image_large_' + id + '.jpeg';
+        } else if (parsed && parsed.kind === 's') {
+          track.url = parsed.url;
+        } else {
+          showToast('Link cần có dạng suno.com/song/xxxxxxxx-xxxx-...');
+          return;
+        }
+        saveState(true);
+        selectTrack(track.id, true);
+      }
+
       async function requestWakeLock() {
         try {
           if ('wakeLock' in navigator && !wakeLockSentinel) {
@@ -1269,8 +1328,9 @@
           if (embedSecondsLeft <= 0) {
             stopEmbedTimer();
             if (state.repeatMode === 'one') {
+              unloadEmbed();
               startEmbedTimer((getCurrentTrack()?.duration || 215) + 2);
-              if (state.tab === 'playing') renderMain();
+              syncSunoHost();
             } else if (state.autoPlayQueue) {
               nextTrack(true);
             }
@@ -1424,18 +1484,29 @@
           await playLocalWithCrossfade(localUrl, track);
           return;
         }
-        // Class 2: Official Suno Embed (no encrypted direct CDN fetch!)
+        // Class 2: khung phát chính thống của Suno
         audioA.pause();
         audioB.pause();
         setBuffering(false);
+        state.tab = 'playing';
+        if (!isRealUuid(track.uuid) && normalizeSunoUrl(track.url)) {
+          resolvingTrackId = track.id;
+          renderAll();
+          await fillTrackUuid(track);
+          if (resolvingTrackId === track.id) resolvingTrackId = null;
+          // người dùng đã chuyển bài khác hoặc bấm dừng trong lúc chờ
+          if (getCurrentTrack()?.id !== track.id || !state.isPlaying) { renderAll(); return; }
+        }
         if (isRealUuid(track.uuid)) {
           embedSecondsLeft = (track.duration || 215) + 2;
-          if (state.tab === 'playing') renderMain();
+          showToast('Bấm ▶ trong khung Suno để nghe');
         } else {
           state.isPlaying = false;
-          showToast('Bài mẫu chưa có tệp nhạc hoặc link Suno thật. Hãy bấm "+ Thêm bài" hoặc "Tệp nhạc".');
-          renderMiniPlayer();
+          showToast('Chưa lấy được mã bài. Hãy dán link đầy đủ của bài bên dưới.');
         }
+        saveState();
+        renderAll();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
       }
 
       function updatePlaybackTimeUI() {
@@ -1480,12 +1551,14 @@
           audioA.pause();
           audioB.pause();
           stopEmbedTimer();
+          unloadEmbed();
           setBuffering(false);
           updateMediaSession(track);
         }
         saveState();
         renderMiniPlayer();
         if (state.tab === 'playing') updatePlayButtonOnly();
+        syncSunoHost();
       }
 
       function seekTo(sec) {
@@ -1567,6 +1640,7 @@
               });
             } else {
               stopEmbedTimer();
+              unloadEmbed();
               state.isPlaying = false;
               renderAll();
             }
@@ -1917,7 +1991,7 @@
             <h3 class="section-title">Thêm link rút gọn Suno</h3>
             <button id="mClose" type="button" class="icon-btn icon-btn-soft">${ic('x', 'ic-sm')}</button>
           </div>
-          <p class="text-xs text-sub mb-3">Dán <strong>1 hoặc nhiều link mỗi dòng</strong> (<code>suno.com/s/...</code>). App tự bóc tên bài, nghệ sĩ, ảnh bìa, <strong>thời lượng thật</strong> và <strong>lời bài hát</strong>.</p>
+          <p class="text-xs text-sub mb-3">Dán <strong>1 hoặc nhiều link mỗi dòng</strong> (<code>suno.com/song/...</code> chắc chắn phát được; link ngắn <code>/s/...</code> đôi khi không đọc được mã bài). App tự bóc tên bài, nghệ sĩ, ảnh bìa, <strong>thời lượng thật</strong> và <strong>lời bài hát</strong>.</p>
           <div class="col gap-3">
             <textarea id="mBatchInput" rows="4" placeholder="https://suno.com/s/UhPZRqnqT3iCmYtR" class="field-textarea font-mono text-xs"></textarea>
             <div class="progress-track"><div id="mBatchBar" class="progress-fill" style="width:0%"></div></div>
@@ -2206,7 +2280,6 @@
           `
           : (hasUuid
               ? `
-                <iframe src="https://suno.com/embed/${escapeHtml(track.uuid)}" class="suno-iframe" allow="autoplay; encrypted-media" loading="lazy" title="${escapeHtml(track.title)}"></iframe>
                 <div class="embed-timer-bar">
                   <div class="row-between gap-2 mb-2">
                     <span class="text-xs font-bold text-primary">Bộ đếm tự chuyển bài (Embed)</span>
@@ -2219,9 +2292,18 @@
                     <button id="btnRepeat" type="button" class="${state.repeatMode !== 'off' ? 'pill-primary' : 'pill-soft'} pill-sm">${ic('repeat', 'ic-xs')}<span>${repeatLabel}</span></button>
                   </div>
                 </div>
-                <p class="text-xs text-sub mt-2" style="margin-bottom:0"><strong>Lớp 2 (Khung chính thống Suno):</strong> Bấm phát trong khung trên rồi bấm <em>Bắt đầu đếm tự chuyển</em>. Để nghe nền tắt màn hình & tự chuyển 100%, gắn tệp MP3 gốc bên dưới.</p>
+                <p class="text-xs text-sub mt-2" style="margin-bottom:0"><strong>Lớp 2 (Khung chính thống Suno):</strong> Bấm ▶ trong khung Suno ở đầu màn hình rồi bấm <em>Bắt đầu đếm tự chuyển</em>. Để nghe nền tắt màn hình & tự chuyển 100%, gắn tệp MP3 gốc bên dưới.</p>
               `
-              : `<div class="embed-navy" style="text-align:center;padding:24px 16px"><p class="text-sm" style="margin:0 0 12px">Bài mẫu chưa có link Suno thật hoặc tệp MP3 máy.</p><button id="btnPickLocalForTrack" type="button" class="pill-primary">${ic('file-audio', 'ic-sm')}<span>Gắn tệp MP3 từ máy</span></button></div>`);
+              : (resolvingTrackId === track.id
+                ? `<div class="embed-navy" style="text-align:center;padding:24px 16px"><p class="text-sm" style="margin:0">Đang đọc mã bài từ Suno…</p></div>`
+                : `<div class="embed-navy" style="padding:18px 16px">
+                    <p class="text-sm" style="margin:0 0 12px">Bài này chưa có mã bài Suno nên chưa phát được.${track.url ? ' Mở link, chờ địa chỉ đổi thành <strong>suno.com/song/…</strong>, sao chép rồi dán vào đây:' : ' Dán link đầy đủ của bài vào đây:'}</p>
+                    <input id="fullLinkInput" type="url" class="field-input text-xs" placeholder="https://suno.com/song/..." style="width:100%;box-sizing:border-box;margin-bottom:10px" />
+                    <div class="row-wrap gap-2">
+                      ${track.url ? `<button id="btnOpenForId" type="button" class="pill-soft pill-sm">1. Mở link Suno</button>` : ''}
+                      <button id="btnApplyFullLink" type="button" class="pill-primary pill-sm">${track.url ? '2. ' : ''}Lưu & phát</button>
+                    </div>
+                  </div>`));
 
         return `
           <div class="row-between gap-2 mb-3">
@@ -2570,6 +2652,8 @@
         });
         on('nowDownloadBtn', () => downloadTrackAudio(getCurrentTrack()));
         on('btnOpenOriginal', () => openExternalUrl(getCurrentTrack()?.url));
+        on('btnOpenForId', () => openExternalUrl(getCurrentTrack()?.url));
+        on('btnApplyFullLink', () => { const cur = getCurrentTrack(); if (cur) applyFullLink(cur, document.getElementById('fullLinkInput').value); });
         on('btnLinkShare', () => shareTrack(getCurrentTrack()));
         on('btnAutoPlayToggle', () => { state.autoPlayQueue = !state.autoPlayQueue; saveState(); renderMain(); });
 
@@ -2662,7 +2746,7 @@
           const now = new Date();
           state.lastBackupAt = now.toTimeString().slice(0, 8) + ' ' + now.toLocaleDateString('vi-VN');
           saveState(true);
-          const blob = new Blob([JSON.stringify({ app: 'SunoPulse Pro PWA', version: '9.3', exportedAt: now.toISOString(), proxyBaseUrl: state.proxyBaseUrl, tracks: state.tracks, playlists: state.playlists, prompts: state.prompts }, null, 2)], { type: 'application/json' });
+          const blob = new Blob([JSON.stringify({ app: 'SunoPulse Pro PWA', version: '9.4', exportedAt: now.toISOString(), proxyBaseUrl: state.proxyBaseUrl, tracks: state.tracks, playlists: state.playlists, prompts: state.prompts }, null, 2)], { type: 'application/json' });
           const fn = 'sunopulse-backup-' + now.toISOString().slice(0, 10).replace(/-/g, '') + '.json';
           triggerBlobDownload(blob, fn); renderMain(); showToast('Đã xuất ' + fn);
         });
@@ -2736,6 +2820,7 @@
         else if (state.tab === 'prompts') main.innerHTML = renderPrompts();
         else if (state.tab === 'tools') main.innerHTML = renderTools();
         bindMainEvents();
+        syncSunoHost();
       }
 
       function renderAll() { renderChrome(); renderMiniPlayer(); renderMain(); }
